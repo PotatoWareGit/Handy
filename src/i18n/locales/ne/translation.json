@@ -15,6 +15,7 @@
   "sidebar": {
     "general": "सामान्य",
     "models": "मोडेलहरू",
+    "performance": "Performance",
     "advanced": "उन्नत",
     "postProcessing": "पोस्ट प्रोसेस",
     "history": "हिस्ट्री",
@@ -396,10 +397,19 @@
       "changeLanguages": "भाषाहरू परिवर्तन गर्नुहोस्",
       "sections": {
         "yours": "यो कम्प्युटरमा",
+        "mlx": "MLX models",
         "fits": "तपाईंका भाषाहरूका लागि",
         "untested": "परीक्षण नगरिएको"
       },
       "untestedNote": "Handy मा परीक्षण गरिएको छैन। यिनी ढिलो हुन सक्छन् वा बढी गल्ती गर्न सक्छन्।",
+      "mlxNote": "Runs on Apple’s MLX engine on Apple Silicon. Pick a quantization: smaller quants use less memory.",
+      "mlxQuant": "Use {{quant}}",
+      "hf": {
+        "label": "Hugging Face model id",
+        "placeholder": "mlx-community/whisper-large-v3-turbo-q4",
+        "download": "Download",
+        "hint": "Paste a Hugging Face repo id: an MLX Whisper model, or a repo with a .gguf file (owner/name or owner/name/file.gguf)."
+      },
       "untestedHidden_one": "थप {{count}} मोडेल डिक्टेसनका लागि ट्युन गरिएको छैन। भेट्न खोज्नुहोस्।",
       "untestedHidden_other": "थप {{count}} मोडेलहरू डिक्टेसनका लागि ट्युन गरिएका छैनन्। भेट्न खोज्नुहोस्।",
       "emptyYours": "अहिलेसम्म कुनै मोडेल छैन। तल एउटा छान्नुहोस्: त्यो डाउनलोड हुन्छ, अनि Handy ले प्रयोग गर्छ।",
@@ -719,6 +729,32 @@
       "showLess": "कम देखाउनुहोस्",
       "dropTitle": "ट्रान्सक्राइब गर्न छोड्नुहोस्",
       "dropDescription": "यो इतिहासमा देखिनेछ।"
+    },
+    "performance": {
+      "title": "Performance",
+      "description": "How fast each model runs on this computer. Speed is in × real-time: at 10×, Handy turns 10 seconds of speech into text in 1 second — higher is faster.",
+      "empty": "No downloaded models yet. Download a model on the Models page first.",
+      "benchmarkNote": "A benchmark loads the model from scratch and transcribes the same built-in 6.8-second speech sample three times; the first, slower pass is a warm-up and isn't counted. Nothing is typed into your apps.",
+      "inUse": "In use",
+      "yourDictations": "Your dictations",
+      "benchmarkSection": "Benchmark",
+      "fasterThanRealtime": "faster than real time",
+      "noDictations": "No dictations yet. Once you use this model, its average speed shows up here.",
+      "benchmarkHint": "Not measured yet. Run a benchmark to time this model on Handy's built-in 6.8-second speech sample.",
+      "benchmark": "Benchmark",
+      "benchmarking": "Benchmarking…",
+      "transcriptions": "Transcriptions",
+      "totalSpeech": "Speech transcribed",
+      "unitSeconds": "s",
+      "unitMinutes": "min",
+      "fastestRun": "Fastest run",
+      "averageRun": "Average run",
+      "modelLoad": "Model load",
+      "alreadyLoaded": "Already loaded",
+      "hardware": "Hardware",
+      "measured": "Measured",
+      "reset": "Reset statistics",
+      "error": "Benchmark failed: {{error}}"
     },
     "debug": {
       "title": "डिबग",

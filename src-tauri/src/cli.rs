@@ -57,6 +57,21 @@ pub struct CliArgs {
     #[arg(long)]
     pub list_models: bool,
 
+    /// Download a model by id and exit. Takes any id --list-models prints, or
+    /// a Hugging Face repo id (owner/name, owner/name/file.gguf, or
+    /// owner/name@revision) to add and download. For MLX models this also
+    /// installs the MLX engine when it is missing.
+    #[arg(long, value_name = "MODEL_ID")]
+    pub download_model: Option<String>,
+
+    /// Benchmark a model on this machine and exit: load it (timing the cold
+    /// load), transcribe the built-in 6.8 s speech clip 3 times after one
+    /// warm-up pass, and print the result. The same measurement the
+    /// Performance page's Benchmark button runs, saved as the model's latest
+    /// benchmark.
+    #[arg(long, value_name = "MODEL_ID")]
+    pub benchmark_model: Option<String>,
+
     /// Repeat the transcription N times (best_ms reports the fastest run).
     #[arg(long, value_name = "N")]
     pub repeat: Option<usize>,

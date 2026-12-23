@@ -28,7 +28,101 @@ The process is entirely local:
 - Transcription uses your choice of models:
   - **Whisper models** (Small/Medium/Turbo/Large) with GPU acceleration when available
   - **Parakeet V3** - CPU-optimized model with excellent performance and automatic language detection
+  - **MLX Whisper models** (Apple Silicon) - Whisper on Apple's [MLX](https://github.com/ml-explore/mlx) runtime, in FP16 or 4-bit
 - Works on Windows, macOS, and Linux
+
+## MLX backend (Apple Silicon)
+
+On Apple Silicon, Handy can run speech models through Apple's MLX runtime
+instead of transcribe.cpp (ggml). Two MLX engines are included:
+
+- **Whisper** (Whisper Tiny → Large v3 Turbo), through `mlx-whisper`;
+- **Cohere Transcribe 2** (14 languages, `mlx-community/cohere-transcribe-2.0-bf16`),
+  through `mlx-audio`. It transcribes only (no translation) and picks its
+  language automatically unless you set one in Settings.
+
+Bundled Whisper models are listed under **Models → MLX models**: each family
+has a quantization picker in its row — **FP16** for full precision or **4-bit**
+for a roughly 3–4× smaller download that uses less memory. Pick the quant, then
+click the row to download and use it; the selected quant is what the app runs.
+Cohere Transcribe 2 and other MLX repos are added by Hugging Face id (below).
+
+The MLX runtime is a small Python sidecar (`scripts/mlx/mlx_engine.py`, compiled
+into the app) that Handy starts as a child of its transcription worker, one
+process per loaded model; it picks the engine from the model's `config.json`.
+The Python environment is not bundled: the first time you download an MLX
+model, Handy creates a private virtual environment at
+`~/Library/Application Support/com.pais.handy/mlx-venv` and installs
+`mlx-whisper` and `mlx-audio` into it (using `uv` when available, otherwise
+`python3 -m venv` + `pip`). If that step can't run, install them by hand:
+
+```bash
+scripts/mlx/setup.sh
+```
+
+Set `HANDY_MLX_PYTHON` to point Handy at an interpreter that already has both
+`mlx-whisper` and `mlx-audio` installed instead. The bundled model files come
+from the `mlx-community` repos on Hugging Face, pinned to a revision in
+`src-tauri/src/mlx/catalog.json` (regenerate it with
+`scripts/mlx/generate_catalog.py`).
+
+MLX models do not do live streaming preview (the overlay shows the transcript
+when you stop recording); long recordings are transcribed in one pass, with the
+language detected by the model itself or set in Settings as usual.
+
+## Adding a model from Hugging Face
+
+The box above the model list on the Models page takes a Hugging Face repo id
+and downloads it:
+
+- a Whisper MLX repo (`config.json` with `n_mels` and `weights.safetensors` or
+  `weights.npz`), such as `mlx-community/whisper-large-v3-turbo-q4`, or a
+  Cohere Transcribe 2 MLX repo (`model_type` `cohere_asr_v2` with
+  `model.safetensors`), such as `mlx-community/cohere-transcribe-2.0-bf16`, is
+  added under **MLX models**;
+- a repo with a `.gguf` file joins the GGUF models: give `owner/name` when the
+  repo publishes one GGUF, or pick a file when it publishes several:
+  `owner/name/file.gguf`;
+- append `@revision` to pin a branch, tag or commit
+  (`owner/name@main`; repos in Handy's bundled catalog stay pinned to the
+  catalog's revision), and a pasted `https://huggingface.co/…` link works too.
+
+The download is pinned to the repo's current commit and uses the same progress
+bar, cancel and delete as any other model. Private and gated repos are refused
+because Handy downloads anonymously. From a terminal:
+
+```bash
+handy --download-model mlx-community/whisper-large-v3-turbo-q4
+handy --download-model handy-computer/whisper-tiny-gguf/whisper-tiny-Q4_K_M.gguf
+```
+
+## Performance
+
+**Settings → Performance** shows how fast each downloaded model runs on this
+computer. Speed is in × real-time: 5× means five seconds of audio are
+transcribed in one second.
+
+- Every batch transcription is timed automatically and folded into an all-time
+  average per model (clip length, total audio, count). A live-preview result
+  decoded while you were still recording is not counted, because its post-stop
+  time is not the model's compute time.
+- **Benchmark** loads the model cold (timing the load) and transcribes a fixed
+  built-in 6.8 s speech clip 3 times, after one uncounted warm-up pass, then
+  restores whatever model was loaded before. The model must already be on
+  disk; nothing is typed into your apps. The result (best/average run, cold
+  load, backend and device) is saved as that model's latest benchmark. The
+  same measurement is available from a terminal:
+
+  ```bash
+  handy --benchmark-model mlx:mlx-community/whisper-tiny-mlx-q4 --json
+  ```
+
+  `--repeat N` sets the number of measured runs (default 3).
+- **Reset statistics** forgets all totals and benchmarks.
+
+Measured on an M1 Pro, 6.84 s clip: Whisper Tiny (MLX, 4-bit) about 0.20 s
+(~34× real-time, cold load ~2.1 s); Cohere Transcribe 2 (MLX, bf16) about
+0.46 s (~15× real-time, cold load ~1.8 s).
 
 ## Quick Start
 
