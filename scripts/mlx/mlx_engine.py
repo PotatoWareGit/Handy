@@ -11,8 +11,11 @@ config.json:
 
 - ``whisper``   — Whisper-family MLX checkpoints (``n_mels`` in the config,
   ``weights.safetensors``/``weights.npz``), run through ``mlx-whisper``.
-- ``mlx_audio`` — Cohere Transcribe 2 MLX checkpoints (``model_type``
-  ``cohere_asr_v2``, ``model*.safetensors``), run through ``mlx-audio``.
+- ``mlx_audio`` — every other speech model mlx-audio can load: Cohere
+  Transcribe 2 (``cohere_asr_v2``), Parakeet, Nemotron, Qwen3-ASR, Granite
+  Speech, SenseVoice, Fun-ASR, Voxtral, Canary, Moonshine, … (weights in
+  ``model*.safetensors``). Arguments are passed only when the model's
+  ``generate(audio, ...)`` accepts them, so one adapter serves all families.
 
 Wire protocol (all integers little-endian uint32):
 
@@ -33,6 +36,7 @@ then fd 1 is pointed at stderr so no library (tqdm, tokenizers, warnings) can
 ever corrupt the framing.
 """
 
+import inspect
 import json
 import os
 import struct
@@ -104,16 +108,39 @@ def _read_config(model_dir):
         return json.load(f)
 
 
-def _detect_backend(config):
-    """Which engine a model directory's config describes, or None."""
-    model_type = config.get("model_type")
-    architectures = config.get("architectures") or []
-    if model_type in ("cohere_asr_v2",) or any(
-        "CohereAsrV2" in str(a) for a in architectures
-    ):
-        return "mlx_audio"
-    if "n_mels" in config:
+# Cohere Transcribe 2's generate() defaults its language to a fixed code; it
+# takes "auto" explicitly when the caller didn't choose one.
+COHERE_V2_ARCH = "cohere_asr_v2"
+
+
+def _detect_backend(model_dir, config):
+    """Which engine a model directory needs, or None."""
+    has_whisper_weights = any(
+        os.path.isfile(os.path.join(model_dir, name))
+        for name in ("weights.npz", "weights.safetensors")
+    )
+    # mlx-whisper checkpoints carry n_mels and its own weights.* layout.
+    if has_whisper_weights and "n_mels" in config:
         return "whisper"
+    # Anything else with a config is handed to mlx-audio, which validates that
+    # it knows the architecture (its error names the unsupported model type).
+    if isinstance(config, dict) and config:
+        return "mlx_audio"
+    return None
+
+
+def _model_type_hint(config):
+    """The model_type to hand mlx-audio's loader, which needs one when a
+    checkpoint's config has none (e.g. Parakeet's NeMo config) or when the
+    directory is a bare HF snapshot named by its commit hash."""
+    model_type = config.get("model_type")
+    if isinstance(model_type, str) and model_type.strip():
+        return model_type.strip()
+    architectures = " ".join(str(a) for a in (config.get("architectures") or []))
+    if "CohereAsrV2" in architectures:
+        return "cohere_asr_v2"
+    if "spec_augment" in config or "rnnt_reduction" in config:
+        return "parakeet"
     return None
 
 
@@ -133,7 +160,7 @@ class WhisperBackend:
     engine = "whisper"
     arch = "whisper"
 
-    def __init__(self, model_dir):
+    def __init__(self, model_dir, config=None):
         import mlx.core as mx
         from mlx_whisper.tokenizer import LANGUAGES
         from mlx_whisper.transcribe import ModelHolder
@@ -220,12 +247,18 @@ class WhisperBackend:
 
 
 class MlxAudioBackend:
-    """Cohere Transcribe 2 through mlx-audio's native MLX runtime."""
+    """Speech models through mlx-audio's unified STT runtime.
+
+    One adapter for Cohere Transcribe, Parakeet, Nemotron, Qwen3-ASR, Granite
+    Speech, SenseVoice, Fun-ASR, Voxtral, Canary, Moonshine and any other
+    model mlx-audio can load. Each model's ``generate(audio, ...)`` has its
+    own keyword set, so arguments are only passed when the signature accepts
+    them (the same approach mlx-audio's own CLI uses).
+    """
 
     engine = "mlx_audio"
-    arch = "cohere_asr_v2"
 
-    def __init__(self, model_dir):
+    def __init__(self, model_dir, config):
         try:
             from mlx_audio.stt import load as load_stt
         except ImportError as exc:  # a venv from before mlx-audio was added
@@ -234,70 +267,158 @@ class MlxAudioBackend:
                 "run scripts/mlx/setup.sh (or re-download an MLX model in Handy)"
             ) from exc
         self.model_dir = model_dir
-        self.model = load_stt(model_dir)
-        self.languages = list(COHERE_V2_LANGUAGES)
+        self.config = config
+        hint = _model_type_hint(config)
+        self.arch = hint or "mlx_audio"
+        self.model = load_stt(model_dir, model_type=hint) if hint else load_stt(model_dir)
+        self.params = inspect.signature(self.model.generate).parameters
+        # Rust's MLX family table owns the advertised language list; the
+        # sidecar only reports what the generate() signature accepts.
+        self.languages = []
 
     def ready_fields(self):
+        params = self.params
+        has_prompt = any(k in params for k in ("prompt", "initial_prompt"))
         return {
             "engine": self.engine,
             "arch": self.arch,
-            "languages": self.languages,
-            "supports_translate": False,
+            "languages": [],
+            "supports_translate": "target_lang" in params,
             "supports_language_detect": True,
-            # Cohere Transcribe 2 has no custom-word prompt slot and performs
-            # no translation task.
-            "supports_vocabulary": False,
-            "supports_initial_prompt": False,
+            "supports_vocabulary": has_prompt or "hotwords" in params,
+            "supports_initial_prompt": has_prompt,
             "supports_long_form": True,
         }
 
     def transcribe(self, request, pcm):
+        import mlx.core as mx
         import numpy as np
 
-        task = request.get("task") or "transcribe"
-        if task != "transcribe":
-            raise ValueError(
-                "Cohere Transcribe 2 does not translate; only transcription is supported"
-            )
-        audio = np.frombuffer(pcm, dtype="<f4")
-        if audio.size == 0:
+        audio_np = np.frombuffer(pcm, dtype="<f4")
+        if audio_np.size == 0:
             raise ValueError("empty audio frame (pcm_len == 0)")
 
-        language = request.get("language")
-        if language not in self.languages:
-            language = "auto"
+        task = request.get("task") or "transcribe"
+        if task not in ("transcribe", "translate"):
+            raise ValueError(f"unsupported task: {task!r}")
+        language = request.get("language") or None
+        params = self.params
 
-        # Word timestamps are off: they add extra CTC alignment passes and the
-        # segment times are populated either way.
-        result = self.model.generate(
-            audio,
-            language=language,
-            transcript_mode="clean",
-            word_timestamps=False,
-            sample_rate=SAMPLE_RATE,
-        )
+        can_translate = "target_lang" in params
+        if task == "translate" and not can_translate:
+            raise ValueError(
+                f"{self.arch} does not translate; only transcription is supported"
+            )
 
-        segments = []
-        for seg in result.segments or []:
-            text = (seg.get("text") or "").strip()
-            if not text:
+        kwargs = {}
+        if can_translate:
+            # Canary-style models take a source and a target language.
+            source = language or "en"
+            kwargs["source_lang"] = source
+            kwargs["target_lang"] = "en" if task == "translate" else source
+        elif "language" in params:
+            if self.arch == COHERE_V2_ARCH:
+                kwargs["language"] = language if language in COHERE_V2_LANGUAGES else "auto"
+            elif language is not None:
+                kwargs["language"] = language
+
+        # Per-family knobs that only some signatures accept.
+        if "transcript_mode" in params:
+            kwargs["transcript_mode"] = "clean"
+        if "word_timestamps" in params:
+            kwargs["word_timestamps"] = False
+        if "sample_rate" in params:
+            kwargs["sample_rate"] = SAMPLE_RATE
+        if "verbose" in params:
+            kwargs["verbose"] = False
+
+        temperature = request.get("temperature")
+        if (
+            isinstance(temperature, (int, float))
+            and not isinstance(temperature, bool)
+            and "temperature" in params
+        ):
+            kwargs["temperature"] = float(temperature)
+
+        prompt = request.get("prompt")
+        vocabulary = request.get("vocabulary")
+        if isinstance(prompt, str) and prompt.strip():
+            if "prompt" in params:
+                kwargs["prompt"] = prompt
+            elif "initial_prompt" in params:
+                kwargs["initial_prompt"] = prompt
+        if isinstance(vocabulary, (list, tuple)):
+            terms = [str(v).strip() for v in vocabulary if str(v).strip()]
+            if terms:
+                if "hotwords" in params:
+                    kwargs["hotwords"] = terms
+                elif "initial_prompt" in params and "initial_prompt" not in kwargs:
+                    kwargs["initial_prompt"] = ", ".join(terms)
+
+        audio = mx.array(audio_np, dtype=mx.float32)
+        out = self.model.generate(audio, **kwargs)
+        # The model's reported language is only surfaced when we let it
+        # detect one (no language request).
+        return _normalize_stt_output(out, report_language=language is None)
+
+
+def _seg_field(segment, *names):
+    """Read the first present field of a segment (dict or object)."""
+    for name in names:
+        if isinstance(segment, dict):
+            if name in segment:
+                return segment[name]
+        elif hasattr(segment, name):
+            return getattr(segment, name)
+    return None
+
+
+def _normalize_stt_output(out, report_language=True):
+    """Turn whatever generate() returned into the sidecar's response shape.
+
+    mlx-audio models return an STTOutput (text/segments/language), a list of
+    segment dicts, or a plain string; segment times are seconds from the
+    start of the audio.
+    """
+    text = None
+    segments = None
+    language = None
+    if isinstance(out, str):
+        text = out
+    elif isinstance(out, (list, tuple)):
+        segments = out
+    else:
+        text = getattr(out, "text", None)
+        segments = getattr(out, "segments", None)
+        language = getattr(out, "language", None)
+
+    normalized = []
+    if segments:
+        for segment in segments:
+            seg_text = _seg_field(segment, "text")
+            seg_text = str(seg_text).strip() if seg_text is not None else ""
+            if not seg_text:
                 continue
-            segments.append(
+            start = _seg_field(segment, "start", "start_time") or 0.0
+            end = _seg_field(segment, "end", "end_time") or 0.0
+            normalized.append(
                 {
-                    "t0_ms": int(round(float(seg.get("start", 0.0)) * 1000.0)),
-                    "t1_ms": int(round(float(seg.get("end", 0.0)) * 1000.0)),
-                    "text": text,
+                    "t0_ms": int(round(float(start) * 1000.0)),
+                    "t1_ms": int(round(float(end) * 1000.0)),
+                    "text": seg_text,
                 }
             )
 
-        # "auto" picks the language internally but does not report which one,
-        # so the detected language stays unknown.
-        return {
-            "ok": True,
-            "text": (result.text or "").strip(),
-            "language": None,
-            "segments": segments,
-        }
+    if text is None:
+        text = " ".join(seg["text"] for seg in normalized)
+    text = str(text or "").strip()
+
+    if not report_language or language in (None, "", "auto"):
+        language = None
+    else:
+        language = str(language)
+
+    return {"ok": True, "text": text, "language": language, "segments": normalized}
 
 
 BACKENDS = {"whisper": WhisperBackend, "mlx_audio": MlxAudioBackend}
@@ -382,13 +503,13 @@ def main(argv):
         config = _read_config(model_dir)
         backend_name = args.backend
         if backend_name == "auto":
-            backend_name = _detect_backend(config)
+            backend_name = _detect_backend(model_dir, config)
         if backend_name not in BACKENDS:
             raise RuntimeError(
-                "unrecognised MLX model layout: config.json is neither Whisper "
-                "nor Cohere Transcribe"
+                "unrecognised MLX model layout: expected a Whisper checkpoint "
+                "or an mlx-audio model (config.json + model*.safetensors)"
             )
-        backend = BACKENDS[backend_name](model_dir)
+        backend = BACKENDS[backend_name](model_dir, config)
     except BaseException as exc:  # noqa: BLE001 - report anything to the parent
         try:
             _write_frame(

@@ -65,6 +65,10 @@ pub struct MlxQuant {
 }
 
 /// One MLX model family, with every quantization it publishes.
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct MlxModel {
     pub id: String,
@@ -74,6 +78,12 @@ pub struct MlxModel {
     #[serde(default)]
     pub recommended: bool,
     pub languages: Vec<String>,
+    /// The family can translate to English (Whisper and Canary can).
+    #[serde(default = "default_true")]
+    pub translate: bool,
+    /// The family detects the spoken language itself.
+    #[serde(default = "default_true", rename = "languageDetection")]
+    pub language_detection: bool,
     pub quants: Vec<MlxQuant>,
 }
 
@@ -131,59 +141,400 @@ pub fn whisper_languages() -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The 14 languages Cohere Transcribe 2 accepts (its model card).
+/// The 14 languages Cohere Transcribe accepts (its model card).
 pub const COHERE_V2_LANGUAGES: &[&str] = &[
     "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh",
 ];
+
+/// NVIDIA Parakeet TDT 0.6B v3 / Nemotron Unified: 25 European languages.
+const EUROPEAN_25_LANGUAGES: &[&str] = &[
+    "bg", "hr", "cs", "da", "nl", "en", "et", "fi", "fr", "de", "el", "hu", "it", "lv", "lt", "mt",
+    "pl", "pt", "ro", "ru", "sk", "sl", "es", "sv", "uk",
+];
+
+/// NVIDIA Nemotron 3.5 ASR Streaming 0.6B: 32 locale-tagged languages.
+const NEMOTRON_35_LANGUAGES: &[&str] = &[
+    "en-US", "en-GB", "es-US", "es-ES", "fr-FR", "fr-CA", "it-IT", "pt-BR", "pt-PT", "nl-NL",
+    "de-DE", "tr-TR", "ru-RU", "ar-AR", "hi-IN", "ja-JP", "ko-KR", "vi-VN", "uk-UA", "pl-PL",
+    "sv-SE", "cs-CZ", "nb-NO", "da-DK", "bg-BG", "fi-FI", "hr-HR", "sk-SK", "zh-CN", "hu-HU",
+    "ro-RO", "et-EE",
+];
+
+/// Qwen3-ASR: 30 languages.
+const QWEN3_ASR_LANGUAGES: &[&str] = &[
+    "zh", "en", "yue", "ar", "de", "fr", "es", "pt", "id", "it", "ko", "ru", "th", "vi", "ja",
+    "tr", "hi", "ms", "nl", "sv", "da", "fi", "pl", "cs", "fil", "fa", "el", "ro", "hu", "mk",
+];
+
+/// Granite Speech (4.0 / 4.1 / Plus).
+const GRANITE_SPEECH_LANGUAGES: &[&str] = &["en", "fr", "de", "es", "pt", "ja"];
+
+/// Granite Speech NAR (4.1 2B NAR).
+const GRANITE_NAR_LANGUAGES: &[&str] = &["en", "fr", "de", "es", "pt"];
+
+/// SenseVoiceSmall.
+const SENSEVOICE_LANGUAGES: &[&str] = &["zh", "yue", "en", "ja", "ko"];
+
+/// Voxtral Mini 3B.
+const VOXTRAL_LANGUAGES: &[&str] = &["en", "fr", "de", "es", "it", "pt", "nl", "hi"];
+
+const ENGLISH_ONLY: &[&str] = &["en"];
 
 /// Which MLX runtime a model directory needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MlxEngine {
     /// Whisper-family checkpoints, run by `mlx-whisper`.
     Whisper,
-    /// Cohere Transcribe 2 checkpoints, run by `mlx-audio`.
+    /// Other speech models (Cohere, Parakeet, Nemotron, Qwen3-ASR, granite,
+    /// SenseVoice, Voxtral, Canary, Moonshine…), run by `mlx-audio`.
     MlxAudio,
 }
 
-/// What a model's `config.json` says about running it on the MLX backend.
+/// What a model's `config.json` says about running it on the MLX backend:
+/// the engine that runs it, its family, languages, and the features Handy can
+/// offer for it (translation, language detection, custom words, long audio).
 #[derive(Debug, Clone)]
 pub struct MlxSpec {
     pub engine: MlxEngine,
-    /// Registry-facing architecture label (`whisper`, `cohere_asr_v2`).
+    /// Registry-facing architecture label (`whisper`, `cohere_asr_v2`,
+    /// `parakeet`, `nemotron_asr`, `qwen3_asr`, ...).
     pub arch: String,
-    /// The languages the model can transcribe.
+    /// The languages the model can transcribe; empty when unknown (the model
+    /// decides, and Handy offers no language restrictions).
     pub languages: Vec<String>,
     pub supports_translate: bool,
     pub supports_language_detect: bool,
+    /// Custom words reach the model as a prompt / hotword list.
+    pub supports_vocabulary: bool,
+    pub supports_initial_prompt: bool,
+    pub supports_long_form: bool,
 }
 
-/// Classify a model's `config.json` text. `None` when no MLX engine Handy
-/// ships can run it.
-///
-/// - Cohere Transcribe 2 (mlx-audio): `model_type` `cohere_asr_v2` /
-///   `CohereAsrV2ForConditionalGeneration`, weights in `model*.safetensors`.
-/// - Whisper (mlx-whisper): an `n_mels` field, weights in
-///   `weights.safetensors` or `weights.npz`.
-pub fn spec_from_config(config: &str) -> Option<MlxSpec> {
-    if config.contains("\"cohere_asr_v2\"") || config.contains("CohereAsrV2") {
-        return Some(MlxSpec {
-            engine: MlxEngine::MlxAudio,
-            arch: "cohere_asr_v2".to_string(),
-            languages: COHERE_V2_LANGUAGES.iter().map(|s| s.to_string()).collect(),
-            supports_translate: false,
-            supports_language_detect: true,
-        });
+fn spec_of(
+    engine: MlxEngine,
+    arch: &str,
+    langs: &[&str],
+    translate: bool,
+    detect: bool,
+    vocabulary: bool,
+    prompt: bool,
+) -> MlxSpec {
+    MlxSpec {
+        engine,
+        arch: arch.to_string(),
+        languages: langs.iter().map(|s| s.to_string()).collect(),
+        supports_translate: translate,
+        supports_language_detect: detect,
+        supports_vocabulary: vocabulary,
+        supports_initial_prompt: prompt,
+        supports_long_form: true,
     }
-    if config.contains("\"n_mels\"") {
+}
+
+/// A JSON string field's value from a config's text, without parsing it.
+fn json_string_field(config: &str, name: &str) -> Option<String> {
+    let needle = format!("\"{name}\"");
+    let start = config.find(&needle)? + needle.len();
+    let rest = config[start..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+/// Recognise a model's `config.json` (and repo id, when known) as one of the
+/// MLX families Handy can run, with what that family can do.
+///
+/// - `mlx-audio` families (weights in `model*.safetensors`): the config's
+///   `model_type` names the family (`cohere_asr_v2`, `parakeet`, `nemotron_asr`,
+///   `qwen3_asr`, `granite_speech`, `sensevoice`, `canary`,
+///   `voxtral`, `moonshine`, ...), and a few mlx-audio speech models outside
+///   that table are accepted generically (no advertised languages).
+/// - Parakeet checkpoints ship a NeMo config with no `model_type` (recognised
+///   by its `spec_augment` / `rnnt_reduction` fields).
+/// - Whisper (mlx-whisper): an `n_mels` config, weights in
+///   `weights.safetensors` or `weights.npz`. Checked last because Fun-ASR
+///   configs also carry `n_mels`.
+pub fn spec_from_repo(config: &str, repo_id: Option<&str>) -> Option<MlxSpec> {
+    let leaf = repo_id
+        .and_then(|r| r.rsplit('/').next())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    // Top-level fields only: NeMo configs (Parakeet) carry nested `model_type`
+    // values (their tokenizer's) that must not be mistaken for the model's.
+    let parsed = serde_json::from_str::<serde_json::Value>(config).ok();
+    let field_str = |name: &str| -> Option<String> {
+        match &parsed {
+            Some(value) => value
+                .get(name)
+                .and_then(|value| value.as_str())
+                .map(|value| value.to_string()),
+            None => json_string_field(config, name),
+        }
+    };
+    let has_field = |name: &str| -> bool {
+        match &parsed {
+            Some(value) => value.get(name).is_some(),
+            None => config.contains(&format!("\"{name}\"")),
+        }
+    };
+    let model_type = field_str("model_type")
+        .map(|t| t.to_ascii_lowercase())
+        .unwrap_or_default();
+    let architectures = parsed
+        .as_ref()
+        .and_then(|value| value.get("architectures"))
+        .and_then(|value| value.as_array())
+        .map(|list| {
+            list.iter()
+                .filter_map(|item| item.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_else(|| {
+            if config.contains("CohereAsrV2") {
+                "CohereAsrV2".to_string()
+            } else {
+                String::new()
+            }
+        });
+
+    let parakeet_languages = |leaf: &str| -> &'static [&'static str] {
+        if leaf.contains("-v2") || leaf.contains("unified") || leaf.contains("-en") {
+            ENGLISH_ONLY
+        } else {
+            EUROPEAN_25_LANGUAGES
+        }
+    };
+
+    let spec = match model_type.as_str() {
+        "cohere_asr_v2" => Some(spec_of(
+            MlxEngine::MlxAudio,
+            "cohere_asr_v2",
+            COHERE_V2_LANGUAGES,
+            false,
+            true,
+            false,
+            false,
+        )),
+        "cohere_asr" => Some(spec_of(
+            MlxEngine::MlxAudio,
+            "cohere_asr",
+            COHERE_V2_LANGUAGES,
+            false,
+            false,
+            false,
+            false,
+        )),
+        "parakeet" | "parakeet_tdt" => Some(spec_of(
+            MlxEngine::MlxAudio,
+            "parakeet",
+            parakeet_languages(&leaf),
+            false,
+            true,
+            false,
+            false,
+        )),
+        "nemotron_asr" | "nemotron_asr_streaming" => {
+            let langs: &[&str] = if leaf.contains("unified") {
+                EUROPEAN_25_LANGUAGES
+            } else {
+                NEMOTRON_35_LANGUAGES
+            };
+            Some(spec_of(
+                MlxEngine::MlxAudio,
+                "nemotron_asr",
+                langs,
+                false,
+                true,
+                false,
+                false,
+            ))
+        }
+        "qwen3_asr" => Some(spec_of(
+            MlxEngine::MlxAudio,
+            "qwen3_asr",
+            QWEN3_ASR_LANGUAGES,
+            false,
+            true,
+            true,
+            true,
+        )),
+        "granite_speech" | "granite_speech_plus" => Some(spec_of(
+            MlxEngine::MlxAudio,
+            "granite_speech",
+            GRANITE_SPEECH_LANGUAGES,
+            false,
+            false,
+            true,
+            true,
+        )),
+        "granite_speech_nar" => Some(spec_of(
+            MlxEngine::MlxAudio,
+            "granite_speech_nar",
+            GRANITE_NAR_LANGUAGES,
+            false,
+            false,
+            false,
+            false,
+        )),
+        "granite_speech5_ctc" => Some(spec_of(
+            MlxEngine::MlxAudio,
+            "granite_speech5_ctc",
+            ENGLISH_ONLY,
+            false,
+            false,
+            false,
+            false,
+        )),
+        "sensevoice" => Some(spec_of(
+            MlxEngine::MlxAudio,
+            "sensevoice",
+            SENSEVOICE_LANGUAGES,
+            false,
+            true,
+            false,
+            false,
+        )),
+        "canary" => Some(spec_of(
+            MlxEngine::MlxAudio,
+            "canary",
+            EUROPEAN_25_LANGUAGES,
+            true,
+            false,
+            false,
+            false,
+        )),
+        "voxtral" => Some(spec_of(
+            MlxEngine::MlxAudio,
+            "voxtral",
+            VOXTRAL_LANGUAGES,
+            false,
+            true,
+            false,
+            false,
+        )),
+        "voxtral_realtime" => Some(spec_of(
+            MlxEngine::MlxAudio,
+            "voxtral_realtime",
+            &[],
+            false,
+            true,
+            false,
+            false,
+        )),
+        "moonshine" => {
+            let langs: &[&str] = if leaf.ends_with("-ar") {
+                &["ar"]
+            } else if leaf.ends_with("-ja") {
+                &["ja"]
+            } else if leaf.ends_with("-ko") {
+                &["ko"]
+            } else {
+                ENGLISH_ONLY
+            };
+            Some(spec_of(
+                MlxEngine::MlxAudio,
+                "moonshine",
+                langs,
+                false,
+                false,
+                false,
+                false,
+            ))
+        }
+        // Other mlx-audio speech models Handy can run by id: the model
+        // decides its language and nothing else is promised.
+        "mimo"
+        | "mimo_v2_asr"
+        | "ming_v3_asr"
+        | "glm"
+        | "glmasr"
+        | "fireredasr2"
+        | "qwen2_audio"
+        | "mms"
+        | "wav2vec"
+        | "lasr_ctc"
+        | "moss_transcribe_diarize"
+        | "sovereignai_transcribe"
+        | "fluid_speech"
+        | "phonon"
+        | "phonon2"
+        | "vibevoice" => {
+            let arch = if model_type == "glm" {
+                "glmasr"
+            } else {
+                model_type.as_str()
+            };
+            Some(spec_of(
+                MlxEngine::MlxAudio,
+                arch,
+                &[],
+                false,
+                true,
+                false,
+                false,
+            ))
+        }
+        // Parakeet checkpoints ship a NeMo config without a `model_type`.
+        "" if has_field("spec_augment") || has_field("rnnt_reduction") => Some(spec_of(
+            MlxEngine::MlxAudio,
+            "parakeet",
+            parakeet_languages(&leaf),
+            false,
+            true,
+            false,
+            false,
+        )),
+        "" if architectures.contains("CohereAsrV2") => Some(spec_of(
+            MlxEngine::MlxAudio,
+            "cohere_asr_v2",
+            COHERE_V2_LANGUAGES,
+            false,
+            true,
+            false,
+            false,
+        )),
+        _ => None,
+    };
+    if spec.is_some() {
+        return spec;
+    }
+
+    // Whisper on mlx-whisper. Checked after the families because some other
+    // configs also carry n_mels (Fun-ASR); Whisper's own config says
+    // `"model_type": "whisper"` or has no model_type at all.
+    let whisper_config = model_type.is_empty() || model_type == "whisper";
+    if whisper_config && (has_field("n_mels") || has_field("n_audio_layer")) {
         return Some(MlxSpec {
             engine: MlxEngine::Whisper,
             arch: "whisper".to_string(),
             languages: whisper_languages(),
             supports_translate: true,
             supports_language_detect: true,
+            supports_vocabulary: true,
+            supports_initial_prompt: true,
+            supports_long_form: true,
         });
     }
     None
+}
+
+/// Classify a model's `config.json` text, without a repo id.
+pub fn spec_from_config(config: &str) -> Option<MlxSpec> {
+    spec_from_repo(config, None)
+}
+
+/// The Hugging Face repo a cache snapshot directory belongs to, from its
+/// `models--owner--name` ancestry (so a family can refine its languages by
+/// model, e.g. Parakeet v2 is English-only while v3 hears 25 languages).
+fn repo_id_from_path(path: &Path) -> Option<String> {
+    path.ancestors().find_map(|dir| {
+        let name = dir.file_name()?.to_str()?;
+        let rest = name.strip_prefix("models--")?;
+        let (owner, repo) = rest.split_once("--")?;
+        Some(format!("{owner}/{repo}"))
+    })
 }
 
 /// A real weights file is at least this big. A partially fetched blob left by
@@ -199,7 +550,8 @@ fn has_weight_file(path: &Path) -> bool {
 /// weight files that engine loads.
 pub fn spec_for_dir(dir: &Path) -> Option<MlxSpec> {
     let config = std::fs::read_to_string(dir.join("config.json")).ok()?;
-    let spec = spec_from_config(&config)?;
+    let repo_id = repo_id_from_path(dir);
+    let spec = spec_from_repo(&config, repo_id.as_deref())?;
     let has_weights = match spec.engine {
         MlxEngine::Whisper => {
             has_weight_file(&dir.join("weights.safetensors"))
@@ -543,7 +895,14 @@ mod tests {
                 quant.repository
             );
             assert!(quant.size_bytes > 0);
-            assert!(family.languages.len() > 50, "Whisper hears many languages");
+            assert!(
+                !family.languages.is_empty(),
+                "{} lists the languages it hears",
+                family.id
+            );
+            if family.id.starts_with("whisper") {
+                assert!(family.languages.len() > 50, "Whisper hears many languages");
+            }
             let (found_family, found_quant) = lookup(&id).expect("lookup finds the variant");
             assert_eq!(found_family.id, family.id);
             assert_eq!(found_quant.repository, quant.repository);
@@ -591,17 +950,20 @@ mod tests {
         assert_eq!(whisper.engine, MlxEngine::Whisper);
         assert_eq!(whisper.arch, "whisper");
         assert!(whisper.supports_translate);
+        assert!(whisper.supports_vocabulary);
         assert!(whisper.languages.len() > 50);
 
         // Cohere Transcribe 2: model_type cohere_asr_v2, 14 languages, no
-        // translation.
-        let cohere = spec_from_config(
+        // translation, no custom words.
+        let cohere = spec_from_repo(
             r#"{"model_type": "cohere_asr_v2", "architectures": ["CohereAsrV2ForConditionalGeneration"]}"#,
+            Some("mlx-community/cohere-transcribe-2.0-bf16"),
         )
         .unwrap();
         assert_eq!(cohere.engine, MlxEngine::MlxAudio);
         assert_eq!(cohere.arch, "cohere_asr_v2");
         assert!(!cohere.supports_translate);
+        assert!(!cohere.supports_vocabulary);
         assert_eq!(
             cohere.languages,
             COHERE_V2_LANGUAGES
@@ -610,7 +972,90 @@ mod tests {
                 .collect::<Vec<_>>()
         );
 
-        // Something else entirely.
-        assert!(spec_from_config(r#"{"model_type": "llama"}"#).is_none());
+        // Parakeet: no model_type (NeMo config), recognised by the weights
+        // config's fields; v3 hears 25 languages, v2 only English.
+        let parakeet_config =
+            r#"{"sample_rate": 16000, "spec_augment": {}, "encoder": {}, "joint": {}}"#;
+        let v3 =
+            spec_from_repo(parakeet_config, Some("mlx-community/parakeet-tdt-0.6b-v3")).unwrap();
+        assert_eq!(v3.arch, "parakeet");
+        assert_eq!(v3.languages.len(), 25);
+        assert!(v3.languages.contains(&"pl".to_string()));
+        let v2 =
+            spec_from_repo(parakeet_config, Some("mlx-community/parakeet-tdt-0.6b-v2")).unwrap();
+        assert_eq!(v2.languages, vec!["en".to_string()]);
+
+        // Nemotron: 32 locale-tagged languages for 3.5 Streaming, 25 for the
+        // Labs Unified model.
+        let nemotron = r#"{"model_type": "nemotron_asr", "encoder": {}}"#;
+        let stream = spec_from_repo(
+            nemotron,
+            Some("mlx-community/nemotron-3.5-asr-streaming-0.6b"),
+        )
+        .unwrap();
+        assert_eq!(stream.arch, "nemotron_asr");
+        assert_eq!(stream.languages.len(), 32);
+        let unified = spec_from_repo(
+            nemotron,
+            Some("mlx-community/nemotron-labs-unified-asr-0.6b-4bit"),
+        )
+        .unwrap();
+        assert_eq!(unified.languages.len(), 25);
+
+        // Qwen3-ASR: 30 languages, hotword (`hotwords`) prompts.
+        let qwen = spec_from_repo(
+            r#"{"model_type": "qwen3_asr"}"#,
+            Some("mlx-community/Qwen3-ASR-0.6B-4bit"),
+        )
+        .unwrap();
+        assert_eq!(qwen.arch, "qwen3_asr");
+        assert_eq!(qwen.languages.len(), 30);
+        assert!(qwen.supports_vocabulary && qwen.supports_initial_prompt);
+
+        // A config with an unknown model_type is refused even when it carries
+        // n_mels: Whisper checkpoints (model_type "whisper" or none) are the
+        // only n_mels configs that become Whisper.
+        assert!(spec_from_repo(r#"{"model_type": "funasr", "n_mels": 80}"#, None).is_none());
+        assert_eq!(
+            spec_from_repo(r#"{"model_type": "whisper", "n_mels": 80}"#, None)
+                .unwrap()
+                .engine,
+            MlxEngine::Whisper
+        );
+
+        // Granite Speech, SenseVoice, Canary (translation), Moonshine.
+        let granite = spec_from_repo(r#"{"model_type": "granite_speech"}"#, None).unwrap();
+        assert_eq!(granite.languages.len(), 6);
+        assert!(!granite.supports_translate);
+        assert!(granite.supports_vocabulary);
+        let nar = spec_from_repo(r#"{"model_type": "granite_speech_nar"}"#, None).unwrap();
+        assert_eq!(nar.arch, "granite_speech_nar");
+        assert_eq!(nar.languages.len(), 5);
+        let sense = spec_from_repo(r#"{"model_type": "sensevoice"}"#, None).unwrap();
+        assert_eq!(
+            sense.languages,
+            vec!["zh", "yue", "en", "ja", "ko"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>()
+        );
+        let canary = spec_from_repo(r#"{"model_type": "canary"}"#, None).unwrap();
+        assert!(canary.supports_translate);
+        assert_eq!(canary.languages.len(), 25);
+        let moonshine = spec_from_repo(
+            r#"{"model_type": "moonshine"}"#,
+            Some("mlx-community/moonshine-base-ko"),
+        )
+        .unwrap();
+        assert_eq!(moonshine.languages, vec!["ko".to_string()]);
+
+        // A generic mlx-audio speech family: accepted, language decided by the
+        // model (no advertised list).
+        let generic = spec_from_repo(r#"{"model_type": "mms"}"#, None).unwrap();
+        assert_eq!(generic.arch, "mms");
+        assert!(generic.languages.is_empty());
+
+        // Something mlx-audio doesn't run: refused.
+        assert!(spec_from_repo(r#"{"model_type": "llama"}"#, None).is_none());
     }
 }

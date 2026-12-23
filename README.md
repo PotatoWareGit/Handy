@@ -37,15 +37,23 @@ On Apple Silicon, Handy can run speech models through Apple's MLX runtime
 instead of transcribe.cpp (ggml). Two MLX engines are included:
 
 - **Whisper** (Whisper Tiny → Large v3 Turbo), through `mlx-whisper`;
-- **Cohere Transcribe 2** (14 languages, `mlx-community/cohere-transcribe-2.0-bf16`),
-  through `mlx-audio`. It transcribes only (no translation) and picks its
-  language automatically unless you set one in Settings.
+- **every other speech family mlx-audio runs**, through `mlx-audio`: Cohere
+  Transcribe 2 (full and Nano, BF16/8-bit/6-bit), Parakeet TDT 0.6B v3 (25
+  European languages) and v2 (English), Nemotron 3.5 ASR Streaming and
+  Nemotron Labs Unified ASR, Qwen3-ASR 0.6B/1.7B, Granite Speech 4.0 1B and
+  4.1 2B NAR, SenseVoice Small — plus Canary, Moonshine, Voxtral and other
+  mlx-audio families when added by Hugging Face id.
 
-Bundled Whisper models are listed under **Models → MLX models**: each family
-has a quantization picker in its row — **FP16** for full precision or **4-bit**
-for a roughly 3–4× smaller download that uses less memory. Pick the quant, then
-click the row to download and use it; the selected quant is what the app runs.
-Cohere Transcribe 2 and other MLX repos are added by Hugging Face id (below).
+Bundled MLX models are listed under **Models → MLX models**, mirroring the
+GGUF/transcribe.cpp catalog: each family has a quantization picker in its row
+(for example **FP16**/**4-bit** for Whisper, **8-bit**/**6-bit**/**BF16** for
+Cohere, **4-bit**…**BF16** for Qwen3-ASR) — smaller quants download and use
+less memory. Pick the quant, then click the row to download and use it; the
+selected quant is what the app runs. Languages, translation support and
+language detection match the same family in the GGUF catalog: Whisper
+translates to English, Canary translates, the others transcribe only; a model
+that detects its language (Parakeet v3, Nemotron, Cohere, Qwen3-ASR, …) or has
+a language you set in Settings gets that language passed through.
 
 The MLX runtime is a small Python sidecar (`scripts/mlx/mlx_engine.py`, compiled
 into the app) that Handy starts as a child of its transcription worker, one
@@ -76,10 +84,12 @@ The box above the model list on the Models page takes a Hugging Face repo id
 and downloads it:
 
 - a Whisper MLX repo (`config.json` with `n_mels` and `weights.safetensors` or
-  `weights.npz`), such as `mlx-community/whisper-large-v3-turbo-q4`, or a
-  Cohere Transcribe 2 MLX repo (`model_type` `cohere_asr_v2` with
-  `model.safetensors`), such as `mlx-community/cohere-transcribe-2.0-bf16`, is
-  added under **MLX models**;
+  `weights.npz`), such as `mlx-community/whisper-large-v3-turbo-q4`, or any
+  other MLX speech model mlx-audio runs (Cohere Transcribe 2, Parakeet,
+  Nemotron, Qwen3-ASR, Granite Speech, SenseVoice, Canary, Moonshine, Voxtral,
+  …: `model*.safetensors` and a `config.json` whose `model_type` names the
+  family; Parakeet's NeMo config is recognised too), such as
+  `mlx-community/cohere-transcribe-2.0-bf16`, is added under **MLX models**;
 - a repo with a `.gguf` file joins the GGUF models: give `owner/name` when the
   repo publishes one GGUF, or pick a file when it publishes several:
   `owner/name/file.gguf`;

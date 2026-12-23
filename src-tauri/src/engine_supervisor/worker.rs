@@ -344,11 +344,46 @@ fn load_mlx(path: &Path) -> Result<LoadedEngine, String> {
     } else {
         loaded.engine.clone()
     };
-    let arch = if loaded.arch.is_empty() {
-        engine.clone()
-    } else {
-        loaded.arch.clone()
-    };
+    // The model's config.json (plus its repo name in the HF cache) is the
+    // single source for what the family can do; the sidecar's ready frame is a
+    // fallback for anything the table doesn't know.
+    let spec = crate::mlx::spec_for_dir(path);
+    let arch = spec
+        .as_ref()
+        .map(|s| s.arch.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if loaded.arch.is_empty() {
+                engine.clone()
+            } else {
+                loaded.arch.clone()
+            }
+        });
+    let languages = spec
+        .as_ref()
+        .map(|s| s.languages.clone())
+        .unwrap_or_else(|| loaded.languages.clone());
+    let supports_translate = spec
+        .as_ref()
+        .map(|s| s.supports_translate)
+        .unwrap_or(loaded.supports_translate);
+    let supports_language_detect = spec
+        .as_ref()
+        .map(|s| s.supports_language_detect)
+        .unwrap_or(loaded.supports_language_detect);
+    let supports_vocabulary = spec
+        .as_ref()
+        .map(|s| s.supports_vocabulary)
+        .unwrap_or(loaded.supports_vocabulary);
+    let supports_initial_prompt = spec
+        .as_ref()
+        .map(|s| s.supports_initial_prompt)
+        .unwrap_or(loaded.supports_initial_prompt);
+    let supports_long_form = spec
+        .as_ref()
+        .map(|s| s.supports_long_form)
+        .unwrap_or(loaded.supports_long_form);
+
     let info = LoadedInfo {
         arch,
         variant: engine.clone(),
@@ -363,15 +398,15 @@ fn load_mlx(path: &Path) -> Result<LoadedEngine, String> {
         on_gpu: true,
         capabilities: Capabilities {
             native_sample_rate: 16_000,
-            languages: loaded.languages,
-            translate_target_languages: if loaded.supports_translate {
+            languages,
+            translate_target_languages: if supports_translate {
                 vec!["en".to_string()]
             } else {
                 Vec::new()
             },
             max_timestamp_kind: TimestampKind::Segment,
-            supports_language_detect: loaded.supports_language_detect,
-            supports_translate: loaded.supports_translate,
+            supports_language_detect,
+            supports_translate,
             // No MLX engine here decodes incrementally; Handy treats them like
             // any other non-streaming model and they handle long audio
             // themselves.
@@ -379,9 +414,9 @@ fn load_mlx(path: &Path) -> Result<LoadedEngine, String> {
             supports_spec_decode: false,
             max_audio_ms: 0,
         },
-        supports_initial_prompt: loaded.supports_initial_prompt,
-        supports_long_form: loaded.supports_long_form,
-        supports_vocabulary: loaded.supports_vocabulary,
+        supports_initial_prompt,
+        supports_long_form,
+        supports_vocabulary,
     };
     Ok(LoadedEngine::Mlx { session, info })
 }
